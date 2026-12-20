@@ -165,6 +165,7 @@ class ChatServiceFileUploadTest {
         String templateText = new org.springframework.core.io.ClassPathResource("prompts/promptTemplate.st")
                 .getContentAsString(StandardCharsets.UTF_8);
 
+        assertTrue(templateText.contains("Default Language is English"));
         assertTrue(templateText.contains("Hindi"));
         assertTrue(templateText.contains("Bhojpuri"));
         assertTrue(templateText.contains("English"));
