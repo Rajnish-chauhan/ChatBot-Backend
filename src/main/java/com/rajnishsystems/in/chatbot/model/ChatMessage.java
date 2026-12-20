@@ -1,13 +1,21 @@
 package com.rajnishsystems.in.chatbot.model;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.*;
 
 import java.time.Instant;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 
 @Entity
 @Table(name = "chat_messages")
 public class ChatMessage {
+
+    private static final ObjectMapper ATTACHMENT_MAPPER = new ObjectMapper();
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -27,6 +35,13 @@ public class ChatMessage {
 
     @Column(name = "created_at")
     private String createdAt = Instant.now().toString();
+
+    @Column(name = "attachments_json", columnDefinition = "TEXT")
+    @JsonIgnore
+    private String attachmentsJson;
+
+    @Transient
+    private List<Map<String, String>> attachments;
 
     @ManyToOne(fetch = FetchType.LAZY)
     @JoinColumn(name = "session_id", nullable = false)
@@ -87,5 +102,38 @@ public class ChatMessage {
 
     public void setSession(ChatSession session) {
         this.session = session;
+    }
+
+    @JsonProperty("attachments")
+    public List<Map<String, String>> getAttachments() {
+        if (this.attachments != null) {
+            return this.attachments;
+        }
+        if (this.attachmentsJson == null || this.attachmentsJson.isBlank()) {
+            return Collections.emptyList();
+        }
+        try {
+            this.attachments = ATTACHMENT_MAPPER.readValue(
+                    this.attachmentsJson,
+                    new TypeReference<List<Map<String, String>>>() {}
+            );
+            return this.attachments;
+        } catch (Exception e) {
+            return Collections.emptyList();
+        }
+    }
+
+    @JsonProperty("attachments")
+    public void setAttachments(List<Map<String, String>> attachments) {
+        this.attachments = attachments;
+        if (attachments == null || attachments.isEmpty()) {
+            this.attachmentsJson = null;
+            return;
+        }
+        try {
+            this.attachmentsJson = ATTACHMENT_MAPPER.writeValueAsString(attachments);
+        } catch (Exception e) {
+            this.attachmentsJson = null;
+        }
     }
 }

@@ -54,9 +54,7 @@ public class ChatController {
     public ResponseEntity<ChatSession> createSession(@AuthenticationPrincipal UserDetails userDetails,
                                                      @RequestBody(required = false) Map<String, String> body) {
         User user = getUser(userDetails);
-        String title = (body != null && body.get("title") != null && !body.get("title").isBlank())
-                ? body.get("title").trim()
-                : "New Chat";
+        String title = sanitizeSessionTitle(body != null ? body.get("title") : null, "New Chat");
 
         ChatSession session = new ChatSession();
         session.setTitle(title);
@@ -82,9 +80,9 @@ public class ChatController {
         ChatSession session = sessionRepository.findById(sessionId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Session not found"));
 
-        String newTitle = body.get("title");
-        if (newTitle != null && !newTitle.isBlank()) {
-            session.setTitle(newTitle.trim());
+        String rawTitle = body != null ? body.get("title") : null;
+        if (rawTitle != null && !rawTitle.isBlank()) {
+            session.setTitle(sanitizeSessionTitle(rawTitle, session.getTitle()));
             session.setUsername(user.getUsername());
             sessionRepository.save(session);
         }
@@ -97,7 +95,7 @@ public class ChatController {
         User user = getUser(userDetails);
         ChatSession session = sessionRepository.findById(sessionId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Session not found"));
-        if (!session.getUser().getId().equals(user.getId())) {
+        if (session.getUser() == null || !session.getUser().getId().equals(user.getId())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied to delete session");
         }
         sessionRepository.delete(session);
@@ -110,14 +108,16 @@ public class ChatController {
                                               @RequestParam(value = "text", required = false) String text,
                                               @RequestParam(value = "message", required = false) String messageFallback,
                                               @RequestParam(value = "files", required = false) List<MultipartFile> files) {
+        User user = getUser(userDetails);
+        validateSessionOwnership(user, sessionId);
         try {
-            User user = getUser(userDetails);
-            validateSessionOwnership(user, sessionId);
             String finalText = (text != null && !text.isBlank()) ? text : (messageFallback != null ? messageFallback : "");
             return chatService.processAndStreamMessage(sessionId, finalText, files, user.getUsername());
+        } catch (ResponseStatusException ex) {
+            throw ex;
         } catch (Throwable ex) {
             log.error("Multipart stream error for session {}: ", sessionId, ex);
-            return Flux.just("Unable to process the uploaded files: " + (ex.getMessage() != null ? ex.getMessage() : "Unexpected error."));
+            return Flux.just("Unable to process the uploaded files right now. Please try again.");
         }
     }
 
@@ -125,23 +125,36 @@ public class ChatController {
     public Flux<String> streamMessageJsonOnly(@AuthenticationPrincipal UserDetails userDetails,
                                               @PathVariable Long sessionId,
                                               @RequestBody ChatRequest request) {
+        User user = getUser(userDetails);
+        validateSessionOwnership(user, sessionId);
         try {
-            User user = getUser(userDetails);
-            validateSessionOwnership(user, sessionId);
             String text = (request != null) ? request.effectiveText() : "";
             return chatService.processAndStreamMessage(sessionId, text, null, user.getUsername());
+        } catch (ResponseStatusException ex) {
+            throw ex;
         } catch (Throwable ex) {
             log.error("JSON stream error for session {}: ", sessionId, ex);
-            return Flux.just("Unable to process your request: " + (ex.getMessage() != null ? ex.getMessage() : "Unexpected error."));
+            return Flux.just("Unable to process your request right now. Please try again.");
         }
     }
 
     private void validateSessionOwnership(User user, Long sessionId) {
         ChatSession session = sessionRepository.findById(sessionId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Session not found"));
-        if (!session.getUser().getId().equals(user.getId())) {
+        if (session.getUser() == null || !session.getUser().getId().equals(user.getId())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Access denied to this session");
         }
+    }
+
+    private static String sanitizeSessionTitle(String rawTitle, String fallback) {
+        if (rawTitle == null || rawTitle.isBlank()) {
+            return fallback;
+        }
+        String cleaned = rawTitle.replaceAll("[\\p{Cntrl}]", " ").replaceAll("\\s+", " ").trim();
+        if (cleaned.isBlank()) {
+            return fallback;
+        }
+        return cleaned.length() > 120 ? cleaned.substring(0, 120) : cleaned;
     }
 
     private User getUser(UserDetails userDetails) {

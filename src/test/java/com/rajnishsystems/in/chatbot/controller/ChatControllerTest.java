@@ -3,6 +3,7 @@ package com.rajnishsystems.in.chatbot.controller;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rajnishsystems.in.chatbot.model.ChatSession;
 import com.rajnishsystems.in.chatbot.model.User;
+import com.rajnishsystems.in.chatbot.repository.ChatMessageRepository;
 import com.rajnishsystems.in.chatbot.repository.ChatSessionRepository;
 import com.rajnishsystems.in.chatbot.repository.UserRepository;
 import com.rajnishsystems.in.chatbot.service.ChatService;
@@ -10,7 +11,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.core.MethodParameter;
@@ -25,10 +25,12 @@ import org.springframework.web.method.support.ModelAndViewContainer;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -47,10 +49,10 @@ class ChatControllerTest {
     private ChatSessionRepository sessionRepository;
 
     @Mock
-    private UserRepository userRepository;
+    private ChatMessageRepository messageRepository;
 
-    @InjectMocks
-    private ChatController chatController;
+    @Mock
+    private UserRepository userRepository;
 
     private User mockUser;
     private UserDetails mockUserDetails;
@@ -65,7 +67,6 @@ class ChatControllerTest {
                 "rajnish", "password", new ArrayList<>()
         );
 
-        // Custom resolver to mock @AuthenticationPrincipal UserDetails parameter
         HandlerMethodArgumentResolver authPrincipalResolver = new HandlerMethodArgumentResolver() {
             @Override
             public boolean supportsParameter(MethodParameter parameter) {
@@ -81,6 +82,12 @@ class ChatControllerTest {
             }
         };
 
+        ChatController chatController = new ChatController(
+                chatService,
+                sessionRepository,
+                messageRepository,
+                userRepository
+        );
         mockMvc = MockMvcBuilders.standaloneSetup(chatController)
                 .setCustomArgumentResolvers(authPrincipalResolver)
                 .build();
@@ -94,7 +101,7 @@ class ChatControllerTest {
         session.setTitle("Project Discussion");
 
         when(userRepository.findByUsername("rajnish")).thenReturn(Optional.of(mockUser));
-        when(sessionRepository.findByUserOrderByIdAsc(mockUser)).thenReturn(List.of(session));
+        when(sessionRepository.findByUserOrderByIdDesc(mockUser)).thenReturn(List.of(session));
 
         mockMvc.perform(get("/api/chat/sessions"))
                 .andExpect(status().isOk())
@@ -105,9 +112,6 @@ class ChatControllerTest {
     @Test
     @DisplayName("POST /api/chat/sessions - Should successfully create a new chat session")
     void testCreateSession() throws Exception {
-        ChatSession newSessionRequest = new ChatSession();
-        newSessionRequest.setTitle("New Chat");
-
         ChatSession savedSession = new ChatSession();
         savedSession.setId(202L);
         savedSession.setTitle("New Chat");
@@ -118,9 +122,49 @@ class ChatControllerTest {
 
         mockMvc.perform(post("/api/chat/sessions")
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(newSessionRequest)))
+                        .content(objectMapper.writeValueAsString(Map.of("title", "New Chat"))))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(202))
                 .andExpect(jsonPath("$.title").value("New Chat"));
+    }
+
+    @Test
+    @DisplayName("GET /api/chat/sessions/{id}/messages - Should block reading another user's session")
+    void testGetSessionMessagesForbiddenForOtherUser() throws Exception {
+        User otherUser = new User();
+        otherUser.setId(99L);
+        otherUser.setUsername("other");
+
+        ChatSession otherSession = new ChatSession();
+        otherSession.setId(555L);
+        otherSession.setUser(otherUser);
+
+        when(userRepository.findByUsername("rajnish")).thenReturn(Optional.of(mockUser));
+        when(sessionRepository.findById(555L)).thenReturn(Optional.of(otherSession));
+
+        mockMvc.perform(get("/api/chat/sessions/555/messages"))
+                .andExpect(status().isForbidden());
+
+        verifyNoInteractions(messageRepository);
+    }
+
+    @Test
+    @DisplayName("DELETE /api/chat/sessions/{id} - Should block deleting another user's session")
+    void testDeleteSessionForbiddenForOtherUser() throws Exception {
+        User otherUser = new User();
+        otherUser.setId(99L);
+        otherUser.setUsername("other");
+
+        ChatSession otherSession = new ChatSession();
+        otherSession.setId(556L);
+        otherSession.setUser(otherUser);
+
+        when(userRepository.findByUsername("rajnish")).thenReturn(Optional.of(mockUser));
+        when(sessionRepository.findById(556L)).thenReturn(Optional.of(otherSession));
+
+        mockMvc.perform(delete("/api/chat/sessions/556"))
+                .andExpect(status().isForbidden());
+
+        verify(sessionRepository, never()).delete(any());
     }
 }

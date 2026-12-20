@@ -32,8 +32,10 @@ import reactor.core.publisher.Flux;
 
 import javax.imageio.IIOImage;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
 import javax.imageio.ImageWriteParam;
 import javax.imageio.ImageWriter;
+import javax.imageio.stream.ImageInputStream;
 import javax.imageio.stream.ImageOutputStream;
 import java.awt.*;
 import java.awt.image.BufferedImage;
@@ -51,12 +53,15 @@ public class ChatService {
 
     private static final Logger log = LoggerFactory.getLogger(ChatService.class);
 
-    // Hard limits enforced in the backend: 20 MB file upload cap and 5,000 tokens maximum context window
+    // Hard limits enforced in the backend: 20 MB file upload cap and context window protection
     private static final long MAX_FILE_SIZE_BYTES = 20L * 1024L * 1024L;
-    private static final int MAX_CONTEXT_TOKENS = 5000;
-    private static final int MAX_USER_MESSAGE_TOKENS = 2500;
-    private static final int MAX_FILE_CONTEXT_TOKENS = 3200;
-    private static final int MAX_HISTORY_TOKENS = 1000;
+    private static final int MAX_CONTEXT_TOKENS = 12000;
+    private static final int MAX_USER_MESSAGE_TOKENS = 4000;
+    private static final int MAX_FILE_CONTEXT_TOKENS = 8000;
+    private static final int MAX_HISTORY_TOKENS = 1500;
+    private static final int MAX_EXTRACTED_CHARS = 200_000;
+    private static final int MAX_IMAGE_DIMENSION = 10_000;
+    private static final long MAX_IMAGE_PIXELS = 25_000_000L;
 
     private final ChatClient chatClient;
     private final VectorStore vectorStore;
@@ -96,14 +101,15 @@ public class ChatService {
                 session = sessionRepository.save(session);
             }
 
-            String safeUserText = (userText != null && !userText.isBlank())
-                    ? userText.trim()
+            String cleanRawUserText = userText != null ? userText.trim() : "";
+            String safeUserText = !cleanRawUserText.isBlank()
+                    ? cleanRawUserText
                     : "Please analyze and explain each attached file concisely.";
 
-            // 1. Check if the user's message alone exceeds the 5,000-token context limit
+            // 1. Check if the user's message alone exceeds the per-message token limit
             int userPromptTokens = estimateTokens(safeUserText);
             if (userPromptTokens > MAX_USER_MESSAGE_TOKENS) {
-                return Flux.just("Message too long: Your message exceeds the maximum allowed context window limit (5,000 tokens). Please shorten your message and try again.");
+                return Flux.just("Message too long: Your message exceeds the maximum allowed prompt limit. Please shorten your message and try again.");
             }
 
             // 2. Check per-file and cumulative 20 MB byte size limit
@@ -123,10 +129,13 @@ public class ChatService {
                 }
             }
 
-            // 3. Extract text/vision content from uploaded files and enforce the 5,000-token context window cap
+            // 3. Extract text/vision content from uploaded files without exceeding the context window cap
             List<ImageAttachment> imageAttachments = new ArrayList<>();
+            List<Map<String, String>> attachmentMetadata = new ArrayList<>();
+            Set<String> seenFileSignatures = new HashSet<>();
             StringBuilder fileContextBuilder = new StringBuilder();
-            int accumulatedFileTokens = 0;
+            int accumulatedDocTokens = 0;
+            int accumulatedImageTokens = 0;
 
             if (files != null && !files.isEmpty()) {
                 int filesCount = Math.min(files.size(), 3);
@@ -134,20 +143,26 @@ public class ChatService {
                     MultipartFile file = files.get(i);
                     if (file == null || file.isEmpty()) continue;
 
-                    int fileIndex = i + 1;
-                    String rawName = (file.getOriginalFilename() != null && !file.getOriginalFilename().isBlank())
-                            ? file.getOriginalFilename()
-                            : "attachment_" + fileIndex;
+                    int fileIndex = attachmentMetadata.size() + 1;
+                    String rawName = sanitizeFilename(file.getOriginalFilename(), fileIndex);
                     String lowerName = rawName.toLowerCase();
                     String contentType = file.getContentType() != null ? file.getContentType().toLowerCase() : "";
 
                     byte[] fileBytes = file.getBytes();
+                    String signature = rawName + ":" + fileBytes.length + ":" + Arrays.hashCode(fileBytes);
+                    if (!seenFileSignatures.add(signature)) {
+                        continue;
+                    }
 
                     MimeType detectedImageMime = detectImageMimeType(fileBytes, lowerName, contentType);
                     if (detectedImageMime != null) {
                         ImageAttachment optimizedImg = prepareImageForVision(fileBytes, rawName, detectedImageMime, imageAttachments.size() + 1);
                         imageAttachments.add(optimizedImg);
-                        accumulatedFileTokens += 250; // Approximate vision token cost
+                        attachmentMetadata.add(Map.of(
+                                "name", rawName,
+                                "type", detectedImageMime.toString()
+                        ));
+                        accumulatedImageTokens += 250; // Approximate vision token cost
                         fileContextBuilder.append(String.format(
                                 "\n[FILE #%d - IMAGE: \"%s\"] (Attached as Vision Image #%d)\n",
                                 fileIndex, rawName, imageAttachments.size()
@@ -177,14 +192,22 @@ public class ChatService {
                     }
 
                     int docTokens = estimateTokens(rawExtractedText);
-                    if (docTokens > MAX_FILE_CONTEXT_TOKENS || (userPromptTokens + accumulatedFileTokens + docTokens) > MAX_CONTEXT_TOKENS) {
-                        return Flux.just(String.format(
-                                "File too long: The content of \"%s\" (~%d tokens) exceeds the maximum 5,000-token context window. Please upload a shorter document or relevant excerpt.",
+                    int projectedFilesTokens = accumulatedDocTokens + accumulatedImageTokens + docTokens;
+                    if (projectedFilesTokens > MAX_FILE_CONTEXT_TOKENS || (userPromptTokens + projectedFilesTokens) > MAX_CONTEXT_TOKENS) {
+                        String guardMsg = String.format(
+                                "File too long: The combined content of \"%s\" (~%d tokens) exceeds the maximum allowed context window. Please upload a shorter document or fewer files.",
                                 rawName, docTokens
-                        ));
+                        );
+                        attachmentMetadata.add(Map.of("name", rawName, "type", contentType.isBlank() ? "application/octet-stream" : contentType));
+                        persistUserAndGuardBotMessage(session, username, cleanRawUserText, attachmentMetadata, userPromptTokens, guardMsg);
+                        return Flux.just(guardMsg);
                     }
 
-                    accumulatedFileTokens += docTokens;
+                    attachmentMetadata.add(Map.of(
+                            "name", rawName,
+                            "type", contentType.isBlank() ? "application/octet-stream" : contentType
+                    ));
+                    accumulatedDocTokens += docTokens;
                     fileContextBuilder.append(String.format(
                             "\n[FILE #%d - DOCUMENT: \"%s\"]\n%s\n[END OF FILE #%d]\n",
                             fileIndex, rawName, rawExtractedText, fileIndex
@@ -192,9 +215,14 @@ public class ChatService {
                 }
             }
 
+            int accumulatedFileTokens = accumulatedDocTokens + accumulatedImageTokens;
+
             // Update session title if still default
             if (session.getTitle() == null || session.getTitle().equalsIgnoreCase("New Chat")) {
-                String cleanTitleSource = safeUserText.replaceAll("\\s+", " ").trim();
+                String titleBasis = !cleanRawUserText.isBlank()
+                        ? cleanRawUserText
+                        : (!attachmentMetadata.isEmpty() ? attachmentMetadata.get(0).get("name") : safeUserText);
+                String cleanTitleSource = titleBasis.replaceAll("\\s+", " ").trim();
                 String newTitle = cleanTitleSource.length() > 32
                         ? cleanTitleSource.substring(0, 32) + "..."
                         : cleanTitleSource;
@@ -205,15 +233,12 @@ public class ChatService {
             // Fetch previous session messages BEFORE saving the incoming user message
             List<ChatMessage> previousMessages = messageRepository.findBySessionIdOrderByIdAsc(sessionId);
 
-            // Persist the incoming user message with username and token count
+            // Persist the incoming user message with structured attachment metadata instead of appending "[Attached N File(s)]"
             ChatMessage userMessageEntity = new ChatMessage();
             userMessageEntity.setSession(session);
             userMessageEntity.setUsername(username);
-            String savedUserText = safeUserText;
-            if (files != null && !files.isEmpty()) {
-                savedUserText += " [Attached " + Math.min(files.size(), 3) + " File(s)]";
-            }
-            userMessageEntity.setText(savedUserText);
+            userMessageEntity.setText(cleanRawUserText);
+            userMessageEntity.setAttachments(attachmentMetadata);
             userMessageEntity.setSender("USER");
             userMessageEntity.setTokensUsed((long) (userPromptTokens + accumulatedFileTokens));
             userMessageEntity.setCreatedAt(Instant.now().toString());
@@ -242,7 +267,18 @@ public class ChatService {
                             || lowerQuery.contains("security")
                             || lowerQuery.contains("password")
                             || lowerQuery.contains("chatbot")
-                            || lowerQuery.contains("rajnish");
+                            || lowerQuery.contains("rajnish")
+                            || lowerQuery.contains("पॉलिसी")
+                            || lowerQuery.contains("प्राइवेसी")
+                            || lowerQuery.contains("गोपनीयता")
+                            || lowerQuery.contains("नियम")
+                            || lowerQuery.contains("डेटा")
+                            || lowerQuery.contains("लिमिट")
+                            || lowerQuery.contains("सुरक्षा")
+                            || lowerQuery.contains("पासवर्ड")
+                            || lowerQuery.contains("अकाउंट")
+                            || lowerQuery.contains("डिलीट")
+                            || lowerQuery.contains("रजनीश");
 
                     if (isPolicyRelated) {
                         String effectiveSearchQuery = "ChatBot Privacy Policy Usage Policy data collection protection security user rights quota " + safeUserText;
@@ -269,10 +305,6 @@ public class ChatService {
                 log.warn("Vector search skipped: {}", e.getMessage());
             }
 
-            if (!fileContextBuilder.isEmpty()) {
-                contextBuilder.append("\nATTACHED FILES CONTENT:\n").append(fileContextBuilder);
-            }
-
             // Build a compact sliding window of recent messages (sent ONCE via .messages() to minimize token consumption)
             int remainingHistoryBudget = Math.min(
                     MAX_HISTORY_TOKENS,
@@ -289,6 +321,11 @@ public class ChatService {
                 for (int i = startIdx; i >= minIdx; i--) {
                     ChatMessage msg = previousMessages.get(i);
                     String rawMsgText = msg.getText() != null ? msg.getText() : "";
+                    if (rawMsgText.isBlank() && msg.getAttachments() != null && !msg.getAttachments().isEmpty()) {
+                        rawMsgText = "Attached file(s): " + msg.getAttachments().stream()
+                                .map(a -> a.getOrDefault("name", "file"))
+                                .collect(Collectors.joining(", "));
+                    }
                     if (rawMsgText.length() > 800) {
                         rawMsgText = rawMsgText.substring(0, 800) + "...";
                     }
@@ -315,8 +352,7 @@ public class ChatService {
                 if (ragPromptTemplate != null && ragPromptTemplate.exists()) {
                     SystemPromptTemplate promptTemplate = new SystemPromptTemplate(ragPromptTemplate);
                     renderedSystemPrompt = promptTemplate.render(Map.of(
-                            "context", safeContext,
-                            "query", safeQueryForTemplate
+                            "context", safeContext
                     ));
                 } else {
                     renderedSystemPrompt = "You are a professional AI assistant developed by Rajnish Chauhan (https://rajnishsystems.in). Context:\n" + safeContext;
@@ -329,23 +365,32 @@ public class ChatService {
             final String finalSysPrompt = sanitizeTemplateBraces(renderedSystemPrompt);
 
             StringBuilder userPromptBuilder = new StringBuilder();
+            if (!fileContextBuilder.isEmpty()) {
+                userPromptBuilder.append("ATTACHED FILES (analyze and address every file listed below):\n")
+                        .append(sanitizeTemplateBraces(fileContextBuilder.toString().trim()))
+                        .append("\n\n");
+            }
             if (!imageAttachments.isEmpty()) {
                 userPromptBuilder.append("Attached Vision Images in order:\n");
                 for (int i = 0; i < imageAttachments.size(); i++) {
                     userPromptBuilder.append("- Image #").append(i + 1).append(": \"").append(imageAttachments.get(i).filename()).append("\"\n");
                 }
+                userPromptBuilder.append("\n");
             }
-            userPromptBuilder.append(safeQueryForTemplate);
-            final String finalUserPromptText = userPromptBuilder.toString();
+            userPromptBuilder.append("USER QUESTION:\n").append(safeQueryForTemplate);
+            final String finalUserPromptText = sanitizeTemplateBraces(userPromptBuilder.toString());
 
+            // finalUserPromptText already includes document text from fileContextBuilder, so add only image vision tokens here
             final int totalInputTokens = estimateTokens(finalSysPrompt)
                     + estimateTokens(finalUserPromptText)
-                    + accumulatedFileTokens
+                    + accumulatedImageTokens
                     + conversationHistoryMessages.stream().mapToInt(m -> estimateTokens(m.getText())).sum();
 
-            // Final guard ensuring total context window never exceeds 5,000 tokens
+            // Final guard ensuring combined request stays within the context window limit
             if (totalInputTokens > MAX_CONTEXT_TOKENS) {
-                return Flux.just("Message or file too long: The combined request exceeds the 5,000-token context window limit. Please shorten your prompt or attach a smaller document.");
+                String guardMsg = "Message or file too long: The combined request exceeds the maximum context window limit. Please shorten your prompt or attach a smaller document.";
+                saveBotMessage(session, username, guardMsg, 0L);
+                return Flux.just(guardMsg);
             }
 
             StringBuilder fullBotResponse = new StringBuilder();
@@ -371,8 +416,7 @@ public class ChatService {
                     .content()
                     .onErrorResume(ex -> {
                         log.error("AI streaming generation failure: ", ex);
-                        return Flux.just("I encountered an error while processing your request: "
-                                + (ex.getMessage() != null ? ex.getMessage() : "AI engine unavailable."));
+                        return Flux.just("I encountered an unexpected error while generating a response. Please try again.");
                     })
                     .doOnNext(fullBotResponse::append)
                     .doFinally(signalType -> {
@@ -406,8 +450,7 @@ public class ChatService {
                     });
         } catch (Throwable fatalEx) {
             log.error("Fatal error in processAndStreamMessage: ", fatalEx);
-            return Flux.just("An unexpected error occurred while processing your message: "
-                    + (fatalEx.getMessage() != null ? fatalEx.getMessage() : "Please try again."));
+            return Flux.just("An unexpected error occurred while processing your message. Please try again.");
         }
     }
 
@@ -419,51 +462,55 @@ public class ChatService {
     private ImageAttachment prepareImageForVision(byte[] rawBytes, String rawName, MimeType detectedMime, int index) {
         String safeResourceName = "image_" + index;
         try {
-            BufferedImage original = ImageIO.read(new ByteArrayInputStream(rawBytes));
-            if (original != null) {
-                int maxDim = 1024;
-                int width = original.getWidth();
-                int height = original.getHeight();
+            if (isImageDimensionsSafe(rawBytes)) {
+                BufferedImage original = ImageIO.read(new ByteArrayInputStream(rawBytes));
+                if (original != null) {
+                    int maxDim = 1024;
+                    int width = original.getWidth();
+                    int height = original.getHeight();
 
-                double scale = Math.min(1.0, Math.min((double) maxDim / width, (double) maxDim / height));
-                int targetW = Math.max(1, (int) Math.round(width * scale));
-                int targetH = Math.max(1, (int) Math.round(height * scale));
+                    double scale = Math.min(1.0, Math.min((double) maxDim / width, (double) maxDim / height));
+                    int targetW = Math.max(1, (int) Math.round(width * scale));
+                    int targetH = Math.max(1, (int) Math.round(height * scale));
 
-                BufferedImage rgbImage = new BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_RGB);
-                Graphics2D g2d = rgbImage.createGraphics();
-                g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-                g2d.setColor(Color.WHITE);
-                g2d.fillRect(0, 0, targetW, targetH);
-                g2d.drawImage(original, 0, 0, targetW, targetH, null);
-                g2d.dispose();
+                    BufferedImage rgbImage = new BufferedImage(targetW, targetH, BufferedImage.TYPE_INT_RGB);
+                    Graphics2D g2d = rgbImage.createGraphics();
+                    g2d.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                    g2d.setColor(Color.WHITE);
+                    g2d.fillRect(0, 0, targetW, targetH);
+                    g2d.drawImage(original, 0, 0, targetW, targetH, null);
+                    g2d.dispose();
 
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
-                if (writers.hasNext()) {
-                    ImageWriter writer = writers.next();
-                    ImageWriteParam param = writer.getDefaultWriteParam();
-                    if (param.canWriteCompressed()) {
-                        param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-                        param.setCompressionQuality(0.80f);
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
+                    if (writers.hasNext()) {
+                        ImageWriter writer = writers.next();
+                        ImageWriteParam param = writer.getDefaultWriteParam();
+                        if (param.canWriteCompressed()) {
+                            param.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+                            param.setCompressionQuality(0.80f);
+                        }
+                        try (ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
+                            writer.setOutput(ios);
+                            writer.write(null, new IIOImage(rgbImage, null, null), param);
+                        } finally {
+                            writer.dispose();
+                        }
+                    } else {
+                        ImageIO.write(rgbImage, "jpg", out);
                     }
-                    try (ImageOutputStream ios = ImageIO.createImageOutputStream(out)) {
-                        writer.setOutput(ios);
-                        writer.write(null, new IIOImage(rgbImage, null, null), param);
-                    } finally {
-                        writer.dispose();
-                    }
-                } else {
-                    ImageIO.write(rgbImage, "jpg", out);
+
+                    byte[] compressedBytes = out.toByteArray();
+                    Resource optimizedResource = new ByteArrayResource(compressedBytes) {
+                        @Override
+                        public String getFilename() {
+                            return safeResourceName;
+                        }
+                    };
+                    return new ImageAttachment(rawName, MimeTypeUtils.IMAGE_JPEG, optimizedResource);
                 }
-
-                byte[] compressedBytes = out.toByteArray();
-                Resource optimizedResource = new ByteArrayResource(compressedBytes) {
-                    @Override
-                    public String getFilename() {
-                        return safeResourceName;
-                    }
-                };
-                return new ImageAttachment(rawName, MimeTypeUtils.IMAGE_JPEG, optimizedResource);
+            } else {
+                log.warn("Skipped raster decoding for oversized image dimensions: {}", rawName);
             }
         } catch (Throwable ex) {
             log.debug("Image optimization skipped for {}: {}", rawName, ex.getMessage());
@@ -476,6 +523,51 @@ public class ChatService {
             }
         };
         return new ImageAttachment(rawName, detectedMime, fallbackResource);
+    }
+
+    private boolean isImageDimensionsSafe(byte[] rawBytes) {
+        try (ImageInputStream iis = ImageIO.createImageInputStream(new ByteArrayInputStream(rawBytes))) {
+            if (iis == null) {
+                return false;
+            }
+            Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+            if (!readers.hasNext()) {
+                return true;
+            }
+            ImageReader reader = readers.next();
+            try {
+                reader.setInput(iis, true, true);
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+                long pixels = (long) width * (long) height;
+                return width > 0 && height > 0
+                        && width <= MAX_IMAGE_DIMENSION
+                        && height <= MAX_IMAGE_DIMENSION
+                        && pixels <= MAX_IMAGE_PIXELS;
+            } finally {
+                reader.dispose();
+            }
+        } catch (Throwable ex) {
+            return true;
+        }
+    }
+
+    private static String sanitizeFilename(String originalFilename, int fileIndex) {
+        if (originalFilename == null || originalFilename.isBlank()) {
+            return "attachment_" + fileIndex;
+        }
+        String baseName = originalFilename.replace('\\', '/');
+        int lastSlash = baseName.lastIndexOf('/');
+        if (lastSlash >= 0) {
+            baseName = baseName.substring(lastSlash + 1);
+        }
+        String cleaned = baseName
+                .replaceAll("[\\p{Cntrl}\"{}]", "")
+                .trim();
+        if (cleaned.isBlank() || ".".equals(cleaned) || "..".equals(cleaned)) {
+            return "attachment_" + fileIndex;
+        }
+        return cleaned.length() > 120 ? cleaned.substring(0, 120) : cleaned;
     }
 
     private MimeType detectImageMimeType(byte[] bytes, String lowerName, String contentType) {
@@ -547,7 +639,40 @@ public class ChatService {
             return "[No readable text could be extracted from this file.]";
         }
 
-        return extracted.replaceAll("\\n{3,}", "\n\n").trim();
+        String normalized = extracted.replaceAll("\\n{3,}", "\n\n").trim();
+        return normalized.length() > MAX_EXTRACTED_CHARS
+                ? normalized.substring(0, MAX_EXTRACTED_CHARS)
+                : normalized;
+    }
+
+    private void saveBotMessage(ChatSession session, String username, String text, long tokensUsed) {
+        ChatMessage botMessage = new ChatMessage();
+        botMessage.setSession(session);
+        botMessage.setUsername(username);
+        botMessage.setText(text);
+        botMessage.setSender("BOT");
+        botMessage.setTokensUsed(tokensUsed);
+        botMessage.setCreatedAt(Instant.now().toString());
+        messageRepository.save(botMessage);
+    }
+
+    private void persistUserAndGuardBotMessage(ChatSession session,
+                                               String username,
+                                               String rawUserText,
+                                               List<Map<String, String>> attachments,
+                                               long userTokens,
+                                               String guardMessage) {
+        ChatMessage userMessage = new ChatMessage();
+        userMessage.setSession(session);
+        userMessage.setUsername(username);
+        userMessage.setText(rawUserText != null ? rawUserText : "");
+        userMessage.setAttachments(attachments);
+        userMessage.setSender("USER");
+        userMessage.setTokensUsed(userTokens);
+        userMessage.setCreatedAt(Instant.now().toString());
+        messageRepository.save(userMessage);
+
+        saveBotMessage(session, username, guardMessage, 0L);
     }
 
     private String sanitizeTemplateBraces(String input) {

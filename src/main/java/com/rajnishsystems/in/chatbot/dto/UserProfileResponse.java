@@ -6,5 +6,8 @@ public record UserProfileResponse(
         String email,
         boolean isGuest,
         boolean isPasswordSet,
-        String profilePic
+        String profilePic,
+        Long tokensUsed,
+        Long apiCallsCount,
+        String token
 ) {}
