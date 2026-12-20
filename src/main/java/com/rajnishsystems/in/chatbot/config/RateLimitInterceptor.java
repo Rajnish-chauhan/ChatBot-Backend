@@ -33,10 +33,10 @@ public class RateLimitInterceptor implements HandlerInterceptor {
                 response.addHeader("X-Rate-Limit-Remaining", String.valueOf(probe.getRemainingTokens()));
                 return true;
             } else {
-                long waitForRefillSeconds = probe.getNanosToWaitForRefill() / 1_000_000_000;
+                long waitForRefillSeconds = Math.max(1L, probe.getNanosToWaitForRefill() / 1_000_000_000L);
                 response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
                 response.addHeader("X-Rate-Limit-Retry-After-Seconds", String.valueOf(waitForRefillSeconds));
-                response.getWriter().write("Daily limit of 100 requests reached. Please try again tomorrow.");
+                response.getWriter().write("Daily limit of 50 requests reached. Please try again tomorrow.");
                 return false;
             }
         }

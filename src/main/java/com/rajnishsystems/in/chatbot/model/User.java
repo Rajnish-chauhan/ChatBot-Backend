@@ -40,6 +40,9 @@ public class User {
     @Column(name = "api_calls_count", columnDefinition = "bigint default 0")
     private Long apiCallsCount = 0L;
 
+    @Column(name = "token_version", columnDefinition = "bigint default 0")
+    private Long tokenVersion = 0L;
+
     @OneToMany(mappedBy = "user", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<ChatSession> sessions = new ArrayList<>();
 
@@ -79,6 +82,18 @@ public class User {
 
     public void setApiCallsCount(Long apiCallsCount) {
         this.apiCallsCount = apiCallsCount;
+    }
+
+    public Long getTokenVersion() {
+        return tokenVersion != null ? tokenVersion : 0L;
+    }
+
+    public void setTokenVersion(Long tokenVersion) {
+        this.tokenVersion = tokenVersion != null ? tokenVersion : 0L;
+    }
+
+    public void incrementTokenVersion() {
+        this.tokenVersion = getTokenVersion() + 1L;
     }
 
     public List<ChatSession> getSessions() { return sessions; }
