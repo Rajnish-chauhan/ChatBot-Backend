@@ -2,12 +2,18 @@ package com.rajnishsystems.in.chatbot.config;
 
 import com.rajnishsystems.in.chatbot.repository.UserRepository;
 import jakarta.servlet.DispatcherType;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletRequestWrapper;
+import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
@@ -33,12 +39,14 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
+import java.io.IOException;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 
 @Configuration
 @EnableWebSecurity
@@ -265,5 +273,70 @@ public class SecurityConfig {
         FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(filter);
         registration.setEnabled(false);
         return registration;
+    }
+
+    /**
+     * Ensures requests targeting production *.rajnishsystems.in hosts always expose scheme=https
+     * (even when TLS terminates at Cloudflare/Nginx over HTTP :80), keeping OAuth2 redirect_uri
+     * consistent across local HTTP (http://localhost:8080) and prod HTTPS (https://api.rajnishsystems.in).
+     */
+    @Bean
+    public FilterRegistrationBean<org.springframework.web.filter.OncePerRequestFilter> prodHttpsSchemeFilterRegistration() {
+        FilterRegistrationBean<org.springframework.web.filter.OncePerRequestFilter> registration =
+                new FilterRegistrationBean<>(createProdHttpsSchemeFilter());
+        registration.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        registration.addUrlPatterns("/*");
+        return registration;
+    }
+
+    public static org.springframework.web.filter.OncePerRequestFilter createProdHttpsSchemeFilter() {
+        return new org.springframework.web.filter.OncePerRequestFilter() {
+            @Override
+            protected void doFilterInternal(
+                    HttpServletRequest request,
+                    HttpServletResponse response,
+                    FilterChain filterChain) throws ServletException, IOException {
+                String serverName = request.getServerName() != null
+                        ? request.getServerName().trim().toLowerCase(Locale.ROOT)
+                        : "";
+                boolean isProdDomain = "rajnishsystems.in".equals(serverName)
+                        || serverName.endsWith(".rajnishsystems.in");
+
+                if (isProdDomain && (!"https".equalsIgnoreCase(request.getScheme()) || !request.isSecure())) {
+                    HttpServletRequest wrapped = new HttpServletRequestWrapper(request) {
+                        @Override
+                        public String getScheme() {
+                            return "https";
+                        }
+
+                        @Override
+                        public boolean isSecure() {
+                            return true;
+                        }
+
+                        @Override
+                        public int getServerPort() {
+                            int port = super.getServerPort();
+                            return (port <= 0 || port == 80 || port == 8080) ? 443 : port;
+                        }
+
+                        @Override
+                        public StringBuffer getRequestURL() {
+                            int port = getServerPort();
+                            StringBuffer url = new StringBuffer("https://").append(getServerName());
+                            if (port != 443) {
+                                url.append(':').append(port);
+                            }
+                            url.append(getRequestURI());
+                            return url;
+                        }
+                    };
+                    filterChain.doFilter(wrapped, response);
+                    return;
+                }
+
+                filterChain.doFilter(request, response);
+            }
+        };
     }
 }

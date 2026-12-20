@@ -258,4 +258,39 @@ class OAuth2HandoffFlowTest {
         String resolved = OAuth2LoginSuccessHandler.resolveFrontendBaseUrl(request, "https://chatbot.rajnishsystems.in");
         assertEquals("https://chatbot.rajnishsystems.in", resolved);
     }
+
+    @Test
+    @DisplayName("Prod HTTPS scheme filter forces https://api.rajnishsystems.in while preserving http://localhost:8080")
+    void testProdHttpsSchemeFilterWorksForLocalAndProd() throws Exception {
+        var filter = com.rajnishsystems.in.chatbot.config.SecurityConfig.createProdHttpsSchemeFilter();
+
+        // 1. Production domain arriving over HTTP proxy (:80 -> :8080) must normalize to https://api.rajnishsystems.in
+        MockHttpServletRequest prodReq = new MockHttpServletRequest("GET", "/oauth2/authorization/google");
+        prodReq.setScheme("http");
+        prodReq.setServerName("api.rajnishsystems.in");
+        prodReq.setServerPort(80);
+
+        jakarta.servlet.http.HttpServletRequest[] captured = new jakarta.servlet.http.HttpServletRequest[1];
+        filter.doFilter(prodReq, new MockHttpServletResponse(), (req, res) ->
+                captured[0] = (jakarta.servlet.http.HttpServletRequest) req);
+
+        assertNotNull(captured[0]);
+        assertEquals("https", captured[0].getScheme());
+        assertTrue(captured[0].isSecure());
+        assertEquals(443, captured[0].getServerPort());
+        assertEquals("https://api.rajnishsystems.in/oauth2/authorization/google", captured[0].getRequestURL().toString());
+
+        // 2. Local development must keep http://localhost:8080 untouched
+        MockHttpServletRequest localReq = new MockHttpServletRequest("GET", "/oauth2/authorization/google");
+        localReq.setScheme("http");
+        localReq.setServerName("localhost");
+        localReq.setServerPort(8080);
+
+        filter.doFilter(localReq, new MockHttpServletResponse(), (req, res) ->
+                captured[0] = (jakarta.servlet.http.HttpServletRequest) req);
+
+        assertEquals("http", captured[0].getScheme());
+        assertFalse(captured[0].isSecure());
+        assertEquals(8080, captured[0].getServerPort());
+    }
 }
